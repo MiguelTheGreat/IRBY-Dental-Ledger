@@ -17,6 +17,7 @@ IRBY Dental Ledger - OCR & document classification pipeline (RapidOCR edition).
 server.py (OCR_PROVIDER=http) and infer.py (OCR_PROVIDER=command) call load(), ready() and
 predict(image_bytes).
 """
+import gc
 import json
 import os
 import sys
@@ -46,10 +47,43 @@ CLASSIFIER_ERROR = None
 _PREDICT_LOCK = threading.Lock()
 
 
+def _env_truthy(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _configure_threads():
+    """Cap OpenCV and TensorFlow thread pools to avoid starving the clinic Node server."""
+    try:
+        import cv2
+        cv2.setNumThreads(min(2, os.cpu_count() or 2))
+    except Exception:
+        pass
+    try:
+        import tensorflow as tf
+        tf.config.threading.set_intra_op_parallelism_threads(2)
+        tf.config.threading.set_inter_op_parallelism_threads(1)
+    except Exception:
+        pass
+
+
+def _run_classifier_forward(inputs):
+    """Direct forward pass avoids Keras model.predict() per-call Dataset/graph memory leaks."""
+    out = CLASSIFIER(inputs, training=False)
+    if hasattr(out, "numpy"):
+        return out.numpy()[0]
+    import numpy as np
+    return np.asarray(out)[0]
+
+
 def load():
     """Load RapidOCR (required) and the Keras classifier (optional) once at startup."""
     global CLASSIFIER, CLASS_NAMES, READER, LOAD_ERROR, CLASSIFIER_ERROR, OCR_FEATURES
     LOAD_ERROR = CLASSIFIER_ERROR = None
+    try:
+        import cv2
+        cv2.setNumThreads(min(2, os.cpu_count() or 2))
+    except Exception:
+        pass
     try:
         from scan import RapidReader
         READER = RapidReader()
@@ -57,6 +91,11 @@ def load():
     except Exception as exc:
         READER = None
         LOAD_ERROR = f"RapidOCR failed to load: {exc}"
+        return
+
+    if _env_truthy("OCR_DISABLE_CLASSIFIER") or _env_truthy("OCR_SKIP_CLASSIFIER"):
+        CLASSIFIER = None
+        CLASSIFIER_ERROR = "disabled by environment"
         return
 
     try:
@@ -68,12 +107,13 @@ def load():
         if not os.path.exists(KERAS_MODEL_PATH):
             CLASSIFIER_ERROR = f"missing {os.path.basename(KERAS_MODEL_PATH)}"
             return
+        _configure_threads()
         import keras
         import numpy as np
         CLASSIFIER = keras.models.load_model(KERAS_MODEL_PATH, compile=False)
         OCR_FEATURES = _neutral_ocr_features(CLASSIFIER, np)
         dummy = [np.zeros((1, 224, 224, 3), np.float32), OCR_FEATURES]
-        CLASSIFIER.predict(dummy, verbose=0)
+        _run_classifier_forward(dummy)
     except Exception as exc:
         CLASSIFIER = None
         CLASSIFIER_ERROR = str(exc)
@@ -116,7 +156,7 @@ def _classify_document(bgr_img, is_pda_form=False):
         return ("form" if is_pda_form else "document"), (0.9 if is_pda_form else 0.5)
     rgb = cv2.cvtColor(cv2.resize(bgr_img, (224, 224), interpolation=cv2.INTER_AREA),
                        cv2.COLOR_BGR2RGB).astype(np.float32)
-    preds = CLASSIFIER.predict([rgb[None, ...], OCR_FEATURES], verbose=0)[0]
+    preds = _run_classifier_forward([rgb[None, ...], OCR_FEATURES])
     n_cls = len(CLASS_NAMES)
     sub = np.asarray(preds[:n_cls], dtype=np.float64)
     total = float(sub.sum())
@@ -159,35 +199,41 @@ def predict(image_bytes: bytes) -> dict:
     import scan
 
     t0 = time.time()
-    with _PREDICT_LOCK:                         # onnxruntime sessions are shared
-        original, work, info = scan.scan_page(READER, image_bytes)
-        doc = scan.ocr_document(READER, work)
-    parsed = FormParser().parse(doc["raw"], doc["clean"], ruled_image=doc["ruled"])
-    tokens_text = [t["text"] for t in parsed["tokens"]]
-    is_pda, hits = pda.is_pda_form(tokens_text)
-
-    info.update(boxes=len(doc["raw"]), handwritingLayer=doc["layered"], pdaMarkers=hits)
+    original = work = doc = parsed = None
     try:
-        doc_type, doc_conf = _classify_document(original, is_pda_form=is_pda)
-    except Exception as exc:
-        doc_type, doc_conf = ("form" if is_pda else "document"), 0.5
-        info["classifier"] = f"failed: {exc}"
+        with _PREDICT_LOCK:                         # onnxruntime sessions are shared
+            original, work, info = scan.scan_page(READER, image_bytes)
+            doc = scan.ocr_document(READER, work)
+        parsed = FormParser().parse(doc["raw"], doc["clean"], ruled_image=doc["ruled"])
+        tokens_text = [t["text"] for t in parsed["tokens"]]
+        is_pda, hits = pda.is_pda_form(tokens_text)
 
-    text = _reading_text(doc["raw"], parsed["med_h"])
-    if is_pda:
-        fields, conf, medical, review = pda.extract(doc, parsed)
-        out = {"fields": fields, "confidence": conf, "medicalHistory": medical}
-    else:
-        fields, conf, review = pda.extract_generic(parsed)
-        out = {"fields": fields, "confidence": conf}
-    if not conf:
-        mean = float(np.mean([r[2] for r in doc["raw"]])) if doc["raw"] else 0.0
-        out["confidence"] = round(mean, 4)
-    info["seconds"] = round(time.time() - t0, 2)
-    # fieldsComplete: the web app must not re-parse `text` for more fields (see server/ocr/parser.js)
-    out.update(documentType=doc_type, documentConfidence=doc_conf, text=text, review=review,
-               fieldsComplete=True, scan=info)
-    return out
+        info.update(boxes=len(doc["raw"]), handwritingLayer=doc["layered"], pdaMarkers=hits)
+        try:
+            with _PREDICT_LOCK:                     # TensorFlow/Keras is not thread-safe
+                doc_type, doc_conf = _classify_document(original, is_pda_form=is_pda)
+        except Exception as exc:
+            doc_type, doc_conf = ("form" if is_pda else "document"), 0.5
+            info["classifier"] = f"failed: {exc}"
+
+        text = _reading_text(doc["raw"], parsed["med_h"])
+        if is_pda:
+            fields, conf, medical, review = pda.extract(doc, parsed)
+            out = {"fields": fields, "confidence": conf, "medicalHistory": medical}
+        else:
+            fields, conf, review = pda.extract_generic(parsed)
+            out = {"fields": fields, "confidence": conf}
+        if not conf:
+            mean = float(np.mean([r[2] for r in doc["raw"]])) if doc["raw"] else 0.0
+            out["confidence"] = round(mean, 4)
+        info["seconds"] = round(time.time() - t0, 2)
+        # fieldsComplete: the web app must not re-parse `text` for more fields (see server/ocr/parser.js)
+        out.update(documentType=doc_type, documentConfidence=doc_conf, text=text, review=review,
+                   fieldsComplete=True, scan=info)
+        return out
+    finally:
+        original = work = doc = parsed = None
+        gc.collect()
 
 
 if __name__ == "__main__":                      # python model.py page.jpg

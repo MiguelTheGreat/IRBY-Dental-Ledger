@@ -244,6 +244,12 @@ def decode(image_bytes):
     img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
     if img is None:
         raise ValueError("Could not decode image bytes (send a JPEG, PNG or WebP image).")
+    h, w = img.shape[:2]
+    longest = max(h, w)
+    if longest > WORK_MAX_SIDE:
+        scale = WORK_MAX_SIDE / float(longest)
+        img = cv2.resize(img, (max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
+                         interpolation=cv2.INTER_AREA)
     return img
 
 

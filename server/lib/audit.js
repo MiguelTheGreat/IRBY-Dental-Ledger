@@ -2,13 +2,14 @@
 // NFR-SEC2: every create/read/update/delete on patient records is logged with
 // user, timestamp and action. Rows are append-only (enforced by DB triggers) and
 // chained with HMAC-SHA256 so any edit made outside the app is detectable.
-const { nn } = require('../db');
+const { nn, transaction } = require('../db');
 
 class AuditLog {
   constructor(db, vault) {
     this.db = db;
     this.vault = vault;
-    this.lastStmt = db.prepare('SELECT hash FROM audit_log ORDER BY seq DESC LIMIT 1');
+    this.lastStmt = db.prepare('SELECT seq, hash FROM audit_log ORDER BY seq DESC LIMIT 1');
+    this.bySeqStmt = db.prepare('SELECT seq, hash FROM audit_log WHERE seq = ?');
     this.insertStmt = db.prepare(`INSERT INTO audit_log
       (ts, user_id, username, role, action, entity, entity_id, patient_id, details, ip, prev_hash, hash)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
@@ -19,25 +20,45 @@ class AuditLog {
       row.entity_id, row.patient_id, row.details, row.ip]);
   }
 
+  _runAtomic(fn) {
+    if (this.db.isTransaction) {
+      this.db.exec('SAVEPOINT audit_append');
+      try {
+        const res = fn();
+        this.db.exec('RELEASE audit_append');
+        return res;
+      } catch (err) {
+        try {
+          this.db.exec('ROLLBACK TO audit_append');
+          this.db.exec('RELEASE audit_append');
+        } catch { /* ignore */ }
+        throw err;
+      }
+    }
+    return transaction(this.db, fn);
+  }
+
   append({ user = null, action, entity = null, entityId = null, patientId = null, details = null, ip = null }) {
-    const last = this.lastStmt.get();
-    const row = {
-      ts: Date.now(),
-      user_id: nn(user && user.id),
-      username: nn(user && user.username),
-      role: nn(user && user.role),
-      action,
-      entity: nn(entity),
-      entity_id: entityId == null ? null : String(entityId),
-      patient_id: nn(patientId),
-      details: details == null ? null : (typeof details === 'string' ? details : JSON.stringify(details)),
-      ip: nn(ip),
-    };
-    const prev = last ? last.hash : 'GENESIS';
-    const hash = this.vault.hmac(prev + '|' + AuditLog.payload(row));
-    this.insertStmt.run(row.ts, row.user_id, row.username, row.role, row.action, row.entity,
-      row.entity_id, row.patient_id, row.details, row.ip, prev, hash);
-    return hash;
+    return this._runAtomic(() => {
+      const last = this.lastStmt.get();
+      const row = {
+        ts: Date.now(),
+        user_id: nn(user && user.id),
+        username: nn(user && user.username),
+        role: nn(user && user.role),
+        action,
+        entity: nn(entity),
+        entity_id: entityId == null ? null : String(entityId),
+        patient_id: nn(patientId),
+        details: details == null ? null : (typeof details === 'string' ? details : JSON.stringify(details)),
+        ip: nn(ip),
+      };
+      const prev = last ? last.hash : 'GENESIS';
+      const hash = this.vault.hmac(prev + '|' + AuditLog.payload(row));
+      this.insertStmt.run(row.ts, row.user_id, row.username, row.role, row.action, row.entity,
+        row.entity_id, row.patient_id, row.details, row.ip, prev, hash);
+      return hash;
+    });
   }
 
   list({ limit = 100, before = null, action = null, patientId = null, username = null } = {}) {
@@ -71,6 +92,31 @@ class AuditLog {
       count++;
     }
     return { ok: true, count, brokenAtSeq: null };
+  }
+
+  /** Verify only rows appended after a previously verified checkpoint (falling back to full verify if anchor changed). */
+  verifyTail({ afterSeq = 0, prevHash = 'GENESIS', prevCount = 0 } = {}) {
+    if (afterSeq > 0) {
+      const anchor = this.bySeqStmt.get(afterSeq);
+      if (!anchor || anchor.hash !== prevHash) {
+        const full = this.verify();
+        const tip = full.ok ? this.lastStmt.get() : null;
+        return { ...full, lastSeq: tip ? tip.seq : 0, lastHash: tip ? tip.hash : 'GENESIS' };
+      }
+    }
+    let prev = prevHash;
+    let lastSeq = afterSeq;
+    let count = prevCount;
+    for (const row of this.db.prepare('SELECT * FROM audit_log WHERE seq > ? ORDER BY seq').iterate(afterSeq)) {
+      const expected = this.vault.hmac(prev + '|' + AuditLog.payload(row));
+      if (row.prev_hash !== prev || row.hash !== expected) {
+        return { ok: false, count, brokenAtSeq: row.seq, lastSeq, lastHash: prev };
+      }
+      prev = row.hash;
+      lastSeq = row.seq;
+      count++;
+    }
+    return { ok: true, count, brokenAtSeq: null, lastSeq, lastHash: prev };
   }
 }
 

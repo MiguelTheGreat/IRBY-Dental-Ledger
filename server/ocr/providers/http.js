@@ -32,6 +32,9 @@ module.exports = (opts) => {
           signal: AbortSignal.timeout(opts.timeoutMs),
         });
       } catch (err) {
+        if (err && (err.name === 'TimeoutError' || err.name === 'AbortError')) {
+          throw new opts.OcrError(504, 'OCR_TIMEOUT', `OCR model server at ${url} timed out after ${Math.round(opts.timeoutMs / 1000)} s.`);
+        }
         throw new opts.OcrError(502, 'OCR_UNAVAILABLE', `Cannot reach the OCR model server at ${url}: ${err.cause ? err.cause.code || err.message : err.message}`);
       }
       const type = res.headers.get('content-type') || '';

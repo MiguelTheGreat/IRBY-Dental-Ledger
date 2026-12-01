@@ -62,7 +62,7 @@ function loadConfig(overrides = {}) {
     },
     ocr: {
       provider: (overrides.ocrProvider || env.OCR_PROVIDER || 'mock').trim().toLowerCase(),
-      timeoutMs: int(env, 'OCR_TIMEOUT_MS', 10000), // NFR-P7: one page in <= 10 s
+      timeoutMs: int(env, 'OCR_TIMEOUT_MS', 30000), // matches .env.example (allows model warm-up / large pages)
       httpUrl: env.OCR_HTTP_URL || 'http://127.0.0.1:8765/predict',
       httpHealthUrl: env.OCR_HTTP_HEALTH_URL || '',
       httpAuth: env.OCR_HTTP_AUTH || '',

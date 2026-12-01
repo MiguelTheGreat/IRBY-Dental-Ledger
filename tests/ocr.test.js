@@ -339,12 +339,18 @@ describe('OCR adapter: http provider', () => {
     await rejectsWith(dead.scan(PNG, 'image/png'), 'OCR_UNAVAILABLE', 502);
   });
 
-  it('NFR-P7: a server that never answers times out', async () => {
-    await assert.rejects(make({ httpUrl: `${base}/slow`, timeoutMs: 150 }).scan(PNG, 'image/png'), (err) => {
-      assert.ok(err instanceof OcrError);
-      assert.ok(['OCR_TIMEOUT', 'OCR_UNAVAILABLE'].includes(err.code), err.code);
-      return true;
-    });
+  it('NFR-P7: a server that never answers times out with 504 OCR_TIMEOUT', async () => {
+    await rejectsWith(make({ httpUrl: `${base}/slow`, timeoutMs: 150 }).scan(PNG, 'image/png'), 'OCR_TIMEOUT', 504);
+  });
+
+  it('bounds concurrent in-flight scans and rejects excess with 503 OCR_BUSY', async () => {
+    const ocr = make({ httpUrl: `${base}/slow`, timeoutMs: 250, maxConcurrent: 2 });
+    const p1 = ocr.scan(PNG, 'image/png').catch((e) => e);
+    const p2 = ocr.scan(PNG, 'image/png').catch((e) => e);
+    await rejectsWith(ocr.scan(PNG, 'image/png'), 'OCR_BUSY', 503);
+    const [e1, e2] = await Promise.all([p1, p2]);
+    assert.equal(e1.code, 'OCR_TIMEOUT');
+    assert.equal(e2.code, 'OCR_TIMEOUT');
   });
 });
 

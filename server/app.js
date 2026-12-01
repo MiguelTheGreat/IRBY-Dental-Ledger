@@ -102,9 +102,10 @@ function createApp(options = {}) {
   api.use((req, res) => res.status(404).json({ error: 'NOT_FOUND', message: `No API route for ${req.method} ${req.originalUrl}` }));
   // eslint-disable-next-line no-unused-vars
   api.use((err, req, res, next) => {
+    if (res.headersSent) return next(err);
     if (err instanceof HttpError || (err && err.status && err.code)) {
-      if (err.code === 'OCR_TIMEOUT' || err.code === 'OCR_FAILED') {
-        ctx.diagnostics.log('WARN', 'ERR-OCR-007', 'ocr', err.message, { path: req.originalUrl });
+      if (err.code === 'OCR_TIMEOUT' || err.code === 'OCR_FAILED' || err.code === 'OCR_UNAVAILABLE' || err.code === 'OCR_BUSY') {
+        ctx.diagnostics.log('WARN', 'ERR-OCR-007', 'ocr', err.message, { path: req.originalUrl, code: err.code });
       }
       return res.status(err.status).json({ error: err.code, message: err.message, ...(err.extra || {}) });
     }

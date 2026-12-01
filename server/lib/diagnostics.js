@@ -95,6 +95,7 @@ class DiagnosticsService {
     this.lagTimer = null;
     this.loopLagMs = 0;
     this.prevStatus = null;
+    this._auditCheckpoint = null;
     this._loadExistingLogs();
   }
 
@@ -152,19 +153,26 @@ class DiagnosticsService {
     return this.logs.map((e) => JSON.stringify(e)).join('\n') + (this.logs.length ? '\n' : '');
   }
 
-  _checkDb() {
+  _checkDb({ full = true } = {}) {
     const t0 = performance.now();
     try {
       const one = this.ctx.db.prepare('SELECT 1 AS ok').get();
-      const qc = this.ctx.db.prepare('PRAGMA quick_check').get();
-      const qcVal = qc ? Object.values(qc)[0] : 'unknown';
+      let qcVal = 'ok';
+      if (full) {
+        const qc = this.ctx.db.prepare('PRAGMA quick_check').get();
+        qcVal = qc ? Object.values(qc)[0] : 'unknown';
+      }
       const ms = Number((performance.now() - t0).toFixed(2));
       if (!one || one.ok !== 1 || String(qcVal).toLowerCase() !== 'ok') {
         return { id: 'db', name: 'SQLite Database', status: 'err', code: 'ERR-DB-001', metric: `${ms} ms`, detail: `quick_check=${qcVal}` };
       }
       let kb = 0;
       try { kb = Math.round(fs.statSync(this.ctx.config.dbFile).size / 1024); } catch { /* :memory: */ }
-      return { id: 'db', name: 'SQLite Database', status: 'ok', code: 'OK', metric: `${ms} ms · ${kb} KB`, detail: 'SELECT 1 & quick_check OK' };
+      return {
+        id: 'db', name: 'SQLite Database', status: 'ok', code: 'OK',
+        metric: `${ms} ms · ${kb} KB`,
+        detail: full ? 'SELECT 1 & quick_check OK' : 'SELECT 1 OK',
+      };
     } catch (err) {
       return { id: 'db', name: 'SQLite Database', status: 'err', code: 'ERR-DB-001', metric: 'error', detail: err.message };
     }
@@ -186,25 +194,43 @@ class DiagnosticsService {
     }
   }
 
-  _checkAudit() {
+  _checkAudit({ full = true } = {}) {
     const t0 = performance.now();
     try {
-      const v = this.ctx.audit.verify();
+      const useIncremental = !full && this._auditCheckpoint && typeof this.ctx.audit.verifyTail === 'function';
+      const v = useIncremental
+        ? this.ctx.audit.verifyTail(this._auditCheckpoint)
+        : (typeof this.ctx.audit.verifyTail === 'function' ? this.ctx.audit.verifyTail() : this.ctx.audit.verify());
       const ms = Number((performance.now() - t0).toFixed(2));
       if (!v.ok) {
+        this._auditCheckpoint = null;
         return {
           id: 'audit', name: 'Audit Hash Chain', status: 'err', code: 'ERR-AUDIT-003',
           metric: `broken @ #${v.brokenAtSeq}`, detail: `Chain verification failed at seq ${v.brokenAtSeq} (${ms} ms)`,
           brokenAtSeq: v.brokenAtSeq, count: v.count,
         };
       }
+      if (v.lastSeq !== undefined && v.lastHash !== undefined) {
+        this._auditCheckpoint = { afterSeq: v.lastSeq, prevHash: v.lastHash, prevCount: v.count };
+      }
       return {
         id: 'audit', name: 'Audit Hash Chain', status: 'ok', code: 'OK',
-        metric: `${v.count} entries (${ms} ms)`, detail: 'HMAC-SHA256 chain intact',
+        metric: `${v.count} entries (${ms} ms)`,
+        detail: useIncremental ? 'HMAC-SHA256 tail intact' : 'HMAC-SHA256 chain intact',
         count: v.count,
       };
     } catch (err) {
-      return { id: 'audit', name: 'Audit Hash Chain', status: 'err', code: 'ERR-AUDIT-003', metric: 'error', detail: err.message };
+      const msg = err && err.message ? err.message : String(err);
+      const isBusy = Boolean(
+        err && (err.code === 'SQLITE_BUSY' || err.errstr === 'database is locked' || /SQLITE_BUSY|locked|busy/i.test(msg))
+      );
+      if (isBusy) {
+        return {
+          id: 'audit', name: 'Audit Hash Chain', status: 'warn', code: 'ERR-DB-001',
+          metric: 'db busy', detail: `Transient SQLite lock during audit check: ${msg}`,
+        };
+      }
+      return { id: 'audit', name: 'Audit Hash Chain', status: 'err', code: 'ERR-DB-001', metric: 'error', detail: msg };
     }
   }
 
@@ -252,10 +278,11 @@ class DiagnosticsService {
   }
 
   runChecks({ reason = 'watchdog', silent = false, actor = null } = {}) {
+    const full = reason !== 'watchdog';
     const checks = {
-      db: this._checkDb(),
+      db: this._checkDb({ full }),
       vault: this._checkVault(),
-      audit: this._checkAudit(),
+      audit: this._checkAudit({ full }),
       storage: this._checkStorage(),
       runtime: this._checkRuntime(),
     };

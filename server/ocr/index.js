@@ -42,6 +42,8 @@ function createOcr(ocrConfig, root) {
     throw new Error(`Unknown OCR_PROVIDER "${name}". Use one of: ${Object.keys(PROVIDERS).join(', ')}`);
   }
   const provider = PROVIDERS[name]()({ ...ocrConfig, root, OcrError });
+  const maxConcurrent = Math.max(1, Number(ocrConfig.maxConcurrent) || 2);
+  let inFlight = 0;
   let statusCache = { at: 0, value: null };
 
   return {
@@ -61,6 +63,10 @@ function createOcr(ocrConfig, root) {
       return value;
     },
     async scan(buffer, mime) {
+      if (inFlight >= maxConcurrent) {
+        throw new OcrError(503, 'OCR_BUSY', 'OCR scanner is busy processing other pages. Please retry in a moment.');
+      }
+      inFlight += 1;
       const started = Date.now();
       let raw;
       try {
@@ -68,6 +74,8 @@ function createOcr(ocrConfig, root) {
       } catch (err) {
         if (err instanceof OcrError) throw err;
         throw new OcrError(502, 'OCR_FAILED', `OCR provider "${name}" failed: ${err.message}`);
+      } finally {
+        inFlight -= 1;
       }
       const result = normalizeResult(raw);
       return { ...result, provider: name, tookMs: Date.now() - started };

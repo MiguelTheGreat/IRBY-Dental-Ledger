@@ -31,12 +31,19 @@ if ('serviceWorker' in navigator && window.isSecureContext) {
 
 // ------------------------------------------------------------------ server status LED (3-state: Healthy / Degraded / Critical)
 let serverUp = true;
+let pinging = false;
 async function pingServer() {
+  if (pinging) return;
+  pinging = true;
   let stateName = 'CRITICAL';
   let code = 'ERR-NET-005';
   let reachable = false;
   try {
-    const r = await fetch('/api/health', { cache: 'no-store' });
+    const fetchOpts = { cache: 'no-store' };
+    if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
+      fetchOpts.signal = AbortSignal.timeout(4000);
+    }
+    const r = await fetch('/api/health', fetchOpts);
     const data = await r.json().catch(() => ({}));
     reachable = true;
     stateName = data.status || (r.ok ? 'HEALTHY' : 'CRITICAL');
@@ -47,6 +54,8 @@ async function pingServer() {
     reachable = false;
     stateName = 'CRITICAL';
     code = 'ERR-NET-005';
+  } finally {
+    pinging = false;
   }
   for (const el of [$('#server-status'), $('#login-server-status')]) {
     if (!el) continue;

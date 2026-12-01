@@ -208,6 +208,39 @@ describe('audit log (NFR-SEC2)', () => {
     assert.equal(new AuditLog(db3, new Vault(crypto.randomBytes(32))).verify().ok, false);
     db3.close();
   });
+
+  it('NFR-SEC2: append() is atomic both standalone and nested inside an outer transaction, and verifyTail() validates incrementally', () => {
+    const db4 = openDatabase(':memory:');
+    try {
+      const a4 = new AuditLog(db4, vault);
+      a4.append({ action: 'CREATE', details: { n: 1 } });
+      transaction(db4, () => {
+        a4.append({ action: 'UPDATE', details: { n: 2 } });
+        a4.append({ action: 'READ', details: { n: 3 } });
+      });
+      assert.deepEqual(a4.verify(), { ok: true, count: 3, brokenAtSeq: null });
+
+      const t1 = a4.verifyTail();
+      assert.equal(t1.ok, true);
+      assert.equal(t1.count, 3);
+      assert.equal(t1.lastSeq, 3);
+
+      a4.append({ action: 'LOGIN', details: { n: 4 } });
+      const t2 = a4.verifyTail({ afterSeq: t1.lastSeq, prevHash: t1.lastHash, prevCount: t1.count });
+      assert.equal(t2.ok, true);
+      assert.equal(t2.count, 4);
+      assert.equal(t2.lastSeq, 4);
+
+      // Anchor tamper forces full verify and reports exact brokenAtSeq
+      db4.exec('DROP TRIGGER audit_log_no_update');
+      db4.prepare("UPDATE audit_log SET hash = 'deadbeef' WHERE seq = 4").run();
+      const t3 = a4.verifyTail({ afterSeq: t2.lastSeq, prevHash: t2.lastHash, prevCount: t2.count });
+      assert.equal(t3.ok, false);
+      assert.equal(t3.brokenAtSeq, 4);
+    } finally {
+      db4.close();
+    }
+  });
 });
 
 describe('db helpers', () => {
